@@ -1,0 +1,157 @@
+# =============================================================================
+# docker-compose.yml
+# Internal services stack for clinical IT environment
+# Services: Nginx reverse proxy, Zabbix monitoring, Portainer management
+# Author: Hatef Ramezani | IT-Systemadministrator
+# =============================================================================
+
+version: "3.8"
+
+# --- Shared network ---
+networks:
+  frontend:
+    driver: bridge
+  backend:
+    driver: bridge
+    internal: true  # No direct internet access for backend services
+
+# --- Persistent volumes ---
+volumes:
+  zabbix-db-data:
+  portainer-data:
+  nginx-certs:
+  nginx-logs:
+
+services:
+
+  # ============================================================
+  # Nginx — Reverse Proxy & SSL Termination
+  # ============================================================
+  nginx:
+    image: nginx:alpine
+    container_name: nginx-proxy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - nginx-certs:/etc/nginx/certs:ro
+      - nginx-logs:/var/log/nginx
+    networks:
+      - frontend
+      - backend
+    depends_on:
+      - zabbix-web
+      - portainer
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    labels:
+      - "description=Reverse proxy and SSL termination"
+
+  # ============================================================
+  # Zabbix — Monitoring Stack
+  # ============================================================
+  zabbix-db:
+    image: mysql:8.0
+    container_name: zabbix-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: zabbix
+      MYSQL_USER: zabbix
+      MYSQL_PASSWORD: ${ZABBIX_DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+    volumes:
+      - zabbix-db-data:/var/lib/mysql
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  zabbix-server:
+    image: zabbix/zabbix-server-mysql:alpine-6.4-latest
+    container_name: zabbix-server
+    restart: unless-stopped
+    environment:
+      DB_SERVER_HOST: zabbix-db
+      MYSQL_DATABASE: zabbix
+      MYSQL_USER: zabbix
+      MYSQL_PASSWORD: ${ZABBIX_DB_PASSWORD}
+      ZBX_STARTPOLLERS: 5
+      ZBX_TIMEOUT: 10
+    depends_on:
+      zabbix-db:
+        condition: service_healthy
+    networks:
+      - backend
+    ports:
+      - "10051:10051"  # Zabbix trapper port for agents
+
+  zabbix-web:
+    image: zabbix/zabbix-web-nginx-mysql:alpine-6.4-latest
+    container_name: zabbix-web
+    restart: unless-stopped
+    environment:
+      ZBX_SERVER_HOST: zabbix-server
+      DB_SERVER_HOST: zabbix-db
+      MYSQL_DATABASE: zabbix
+      MYSQL_USER: zabbix
+      MYSQL_PASSWORD: ${ZABBIX_DB_PASSWORD}
+      PHP_TZ: Europe/Berlin
+    depends_on:
+      - zabbix-server
+    networks:
+      - frontend
+      - backend
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ============================================================
+  # Portainer — Docker Management UI
+  # ============================================================
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: portainer
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - portainer-data:/data
+    networks:
+      - frontend
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    labels:
+      - "description=Docker container management"
+
+  # ============================================================
+  # Watchtower — Automatic container updates (non-production images)
+  # ============================================================
+  watchtower:
+    image: containrrr/watchtower
+    container_name: watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      WATCHTOWER_SCHEDULE: "0 0 3 * * 0"   # Every Sunday at 03:00
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_NOTIFICATIONS: email
+      WATCHTOWER_NOTIFICATION_EMAIL_TO: ${ALERT_EMAIL}
+      WATCHTOWER_NOTIFICATION_EMAIL_FROM: watchtower@hospital.local
+      WATCHTOWER_NOTIFICATION_EMAIL_SERVER: ${SMTP_SERVER}
+    networks:
+      - backend
+    # Only watch specific containers — never auto-update production DBs
+    command: nginx-proxy portainer watchtower
